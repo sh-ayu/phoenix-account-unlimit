@@ -48,7 +48,7 @@ cl /nologo /c /O2 /MT /W3 /I"$mhInc" /I"$mhSrc" /I"$mhSrc\hde" /Fo"$($mhObjs[3])
 cl /nologo /c /std:c++20 /EHsc /O2 /MT /W4 /I"$mhInc" /Fo"$obj\dll.obj" "$src\dll.cpp" || exit /b 1
 link /nologo /DLL /OUT:"$dll" /IMPLIB:"$obj\dll.lib" "$obj\dll.obj" "$($mhObjs[0])" "$($mhObjs[1])" "$($mhObjs[2])" "$($mhObjs[3])" user32.lib || exit /b 1
 cl /nologo /std:c++20 /EHsc /O2 /MT /W4 "$src\injector.cpp" /Fo:"$obj\injector.obj" /Fe:"$exe" advapi32.lib user32.lib || exit /b 1
-cl /nologo /std:c++20 /EHsc /O2 /MT /W4 "$src\launcher_gui.cpp" /Fo:"$obj\launcher_gui.obj" /Fe:"$gui" user32.lib /link /SUBSYSTEM:WINDOWS || exit /b 1
+cl /nologo /std:c++20 /EHsc /O2 /MT /W4 "$src\launcher_gui.cpp" /Fo:"$obj\launcher_gui.obj" /Fe:"$gui" user32.lib shell32.lib /link /SUBSYSTEM:WINDOWS || exit /b 1
 exit /b 0
 "@
 

@@ -84,10 +84,9 @@ inline std::string hexBytes(const std::uint8_t* bytes, size_t count) {
    return out;
 }
 
-inline std::vector<PatchDef> loadConfig(const std::string& path) {
+inline std::vector<PatchDef> loadConfigFromFile(FILE* file) {
    std::vector<PatchDef> patches;
-   FILE* file = nullptr;
-   if (fopen_s(&file, path.c_str(), "rb") != 0 || file == nullptr) {
+   if (file == nullptr) {
       return patches;
    }
 
@@ -143,6 +142,22 @@ inline std::vector<PatchDef> loadConfig(const std::string& path) {
    flush();
    fclose(file);
    return patches;
+}
+
+inline std::vector<PatchDef> loadConfig(const std::wstring& path) {
+   FILE* file = nullptr;
+   if (_wfopen_s(&file, path.c_str(), L"rb") != 0 || file == nullptr) {
+      return {};
+   }
+   return loadConfigFromFile(file);
+}
+
+inline std::vector<PatchDef> loadConfig(const std::string& path) {
+   FILE* file = nullptr;
+   if (fopen_s(&file, path.c_str(), "rb") != 0 || file == nullptr) {
+      return {};
+   }
+   return loadConfigFromFile(file);
 }
 
 inline std::wstring selfDirectory(const void* anchor) {

@@ -20,7 +20,7 @@ namespace phxal {
 
 struct BytePattern {
    std::vector<std::uint8_t> bytes;
-   std::vector<std::uint8_t> mask;  // 1 = match, 0 = wildcard
+   std::vector<std::uint8_t> mask;  // bitmask: 0xFF = exact, 0x00 = wildcard, e.g. 0xF8 = upper 5 bits
    size_t anchorIndex = 0;
 };
 
@@ -33,7 +33,7 @@ struct SubPatchSpec {
 
 struct SigGroupSpec {
    const char* groupName;
-   const char* patternText;
+   std::vector<const char*> patternVariants;
    std::vector<SubPatchSpec> patches;
 };
 
@@ -62,14 +62,28 @@ inline bool parsePattern(const char* text, BytePattern& out) {
       }
       if (token == "?" || token == "??") {
          out.bytes.push_back(0);
-         out.mask.push_back(0);
+         out.mask.push_back(0x00);
       } else {
-         unsigned value = 0;
-         if (sscanf_s(token.c_str(), "%x", &value) != 1 || value > 0xFF) {
-            return false;
+         const size_t slash = token.find('/');
+         if (slash != std::string::npos) {
+            unsigned val = 0;
+            unsigned msk = 0;
+            const std::string left = token.substr(0, slash);
+            const std::string right = token.substr(slash + 1);
+            if (sscanf_s(left.c_str(), "%x", &val) != 1 || val > 0xFF ||
+                sscanf_s(right.c_str(), "%x", &msk) != 1 || msk > 0xFF) {
+               return false;
+            }
+            out.bytes.push_back(static_cast<std::uint8_t>(val & msk));
+            out.mask.push_back(static_cast<std::uint8_t>(msk));
+         } else {
+            unsigned value = 0;
+            if (sscanf_s(token.c_str(), "%x", &value) != 1 || value > 0xFF) {
+               return false;
+            }
+            out.bytes.push_back(static_cast<std::uint8_t>(value));
+            out.mask.push_back(0xFF);
          }
-         out.bytes.push_back(static_cast<std::uint8_t>(value));
-         out.mask.push_back(1);
       }
       token.clear();
    }
@@ -77,14 +91,14 @@ inline bool parsePattern(const char* text, BytePattern& out) {
       return false;
    }
 
-   // Pick a less frequent fixed byte as the memchr anchor to speed up scans.
+   // Pick a less frequent exact (0xFF-masked) byte as the memchr anchor to speed up scans.
    auto isCommon = [](std::uint8_t b) {
       return b == 0x00 || b == 0x48 || b == 0x49 || b == 0x89 || b == 0x8B || b == 0x83 ||
              b == 0xFF || b == 0xE8 || b == 0xCC || b == 0x90 || b == 0x24 || b == 0x4C;
    };
    bool haveAnchor = false;
    for (size_t i = 0; i < out.bytes.size(); ++i) {
-      if (out.mask[i] != 0 && !isCommon(out.bytes[i])) {
+      if (out.mask[i] == 0xFF && !isCommon(out.bytes[i])) {
          out.anchorIndex = i;
          haveAnchor = true;
          break;
@@ -92,7 +106,7 @@ inline bool parsePattern(const char* text, BytePattern& out) {
    }
    if (!haveAnchor) {
       for (size_t i = 0; i < out.bytes.size(); ++i) {
-         if (out.mask[i] != 0) {
+         if (out.mask[i] == 0xFF) {
             out.anchorIndex = i;
             haveAnchor = true;
             break;
@@ -108,7 +122,7 @@ inline BytePattern makePatchedPattern(const BytePattern& orig, const SigGroupSpe
       for (size_t i = 0; i < sub.apply.size(); ++i) {
          if (sub.offset + i < patched.bytes.size()) {
             patched.bytes[sub.offset + i] = sub.apply[i];
-            patched.mask[sub.offset + i] = 1;
+            patched.mask[sub.offset + i] = 0xFF;
          }
       }
    }
@@ -118,7 +132,8 @@ inline BytePattern makePatchedPattern(const BytePattern& orig, const SigGroupSpe
 inline bool matchAt(const std::uint8_t* ptr, const BytePattern& pat) {
    const size_t n = pat.bytes.size();
    for (size_t i = 0; i < n; ++i) {
-      if (pat.mask[i] != 0 && ptr[i] != pat.bytes[i]) {
+      const std::uint8_t m = pat.mask[i];
+      if (m != 0 && (ptr[i] & m) != pat.bytes[i]) {
          return false;
       }
    }
@@ -159,9 +174,11 @@ inline const std::vector<SigGroupSpec>& builtinSignatures() {
    static const std::vector<SigGroupSpec> kSpecs = {
       {
          "add_gate",
-         "48 89 D6 48 83 FA 05 72 2D C6 41 18 01 48 89 4D F8 48 83 39 FD 77 14 "
-         "48 8B 4D F8 E8 ?? ?? ?? ?? 90 48 8B 4D F8 E8 ?? ?? ?? ?? 90 "
-         "48 8B 45 F8 48 C7 00 FF FF FF FF 48 83 FE 05 0F 92 C0",
+         {
+            "48 89 D6 48 83 FA 05 72 2D C6 41 18 01 48 89 4D F8 48 83 39 FD 77 14 "
+            "48 8B 4D F8 E8 ?? ?? ?? ?? 90 48 8B 4D F8 E8 ?? ?? ?? ?? 90 "
+            "48 8B 45 F8 48 C7 00 FF FF FF FF 48 83 FE 05 0F 92 C0",
+         },
          {
             {"add_gate_count", 3, {0x48, 0x83, 0xFA, 0x05}, {0x48, 0x83, 0xFA, 0x7F}},
             {"add_gate_result", 54, {0x48, 0x83, 0xFE, 0x05}, {0x48, 0x83, 0xFE, 0x7F}},
@@ -169,20 +186,27 @@ inline const std::vector<SigGroupSpec>& builtinSignatures() {
       },
       {
          "add_gate_row",
-         "48 8D 4F 10 48 89 DA E8 ?? ?? ?? ?? 90 48 83 7F 20 04 77 04 "
-         "C6 47 58 00 C6 87 F8 00 00 00 01 48 8D 4D D0 E8 ?? ?? ?? ?? 90 "
-         "48 8D 4D E0 E8 ?? ?? ?? ??",
          {
-            {"add_gate_row", 13, {0x48, 0x83, 0x7F, 0x20, 0x04}, {0x48, 0x83, 0x7F, 0x20, 0x7F}},
+            // Older Phoenix layout (e.g. 2.0.100825):
+            //   call ...; nop; cmp qword [reg+disp8], 4; ja +4; mov byte [reg+disp8], 0
+            "E8 ?? ?? ?? ?? 90 48 83 78/F8 ?? 04 77 04 C6 40/F8 ?? 00",
+            // Newer Phoenix layout (e.g. 2.0.101304 / 2.0.101321 / 2.0.101406):
+            //   call ...; nop; cmp qword [reg+disp8], 4; ja +7; mov byte [reg+disp32], 0
+            "E8 ?? ?? ?? ?? 90 48 83 78/F8 ?? 04 77 07 C6 80/F8 ?? ?? 00 00 00",
+         },
+         {
+            {"add_gate_row", 10, {0x04}, {0x7F}},
          },
       },
       {
          "keep_extra_accounts",
-         "48 89 CE 48 8B 5A 10 48 83 FB 05 76 61 48 89 D7 48 83 C3 FB "
-         "48 C7 44 24 20 68 00 00 00 48 8D 4C 24 28 41 B9 08 00 00 00 "
-         "48 89 DA 45 31 C0 E8 ?? ?? ?? ?? 48 8B 4C 24 30 83 7C 24 28 01 "
-         "74 51 48 8B 44 24 38 48 89 0E 48 89 46 08 48 C7 47 10 05 00 00 00 "
-         "48 89 5E 10 BA 08 02 00 00",
+         {
+            "48 89 CE 48 8B 5A 10 48 83 FB 05 76 61 48 89 D7 48 83 C3 FB "
+            "48 C7 44 24 20 68 00 00 00 48 8D 4C 24 28 41 B9 08 00 00 00 "
+            "48 89 DA 45 31 C0 E8 ?? ?? ?? ?? 48 8B 4C 24 30 83 7C 24 28 01 "
+            "74 51 48 8B 44 24 38 48 89 0E 48 89 46 08 48 C7 47 10 05 00 00 00 "
+            "48 89 5E 10 BA 08 02 00 00",
+         },
          {
             {
                "keep_extra_accounts",
@@ -211,19 +235,27 @@ inline std::vector<ResolvedGroup> resolveSignatures(const std::vector<ExecSlice>
       ResolvedGroup resolved;
       resolved.groupName = spec.groupName;
 
-      BytePattern origPat;
-      if (!parsePattern(spec.patternText, origPat)) {
-         results.push_back(std::move(resolved));
-         continue;
-      }
-      const BytePattern patchedPat = makePatchedPattern(origPat, spec);
-
       std::uint64_t origRva = 0;
       std::uint64_t patchedRva = 0;
-      for (const ExecSlice& slice : slices) {
-         scanBuffer(slice.data, slice.size, slice.rva, origPat, resolved.matchesOriginal, origRva);
-         scanBuffer(
-            slice.data, slice.size, slice.rva, patchedPat, resolved.matchesPatched, patchedRva);
+      bool parseOk = !spec.patternVariants.empty();
+      for (const char* variantText : spec.patternVariants) {
+         BytePattern origPat;
+         if (!parsePattern(variantText, origPat)) {
+            parseOk = false;
+            break;
+         }
+         const BytePattern patchedPat = makePatchedPattern(origPat, spec);
+         for (const ExecSlice& slice : slices) {
+            scanBuffer(slice.data, slice.size, slice.rva, origPat, resolved.matchesOriginal, origRva);
+            scanBuffer(
+               slice.data, slice.size, slice.rva, patchedPat, resolved.matchesPatched, patchedRva);
+         }
+      }
+      if (!parseOk) {
+         resolved.matchesOriginal = 0;
+         resolved.matchesPatched = 0;
+         results.push_back(std::move(resolved));
+         continue;
       }
 
       if (resolved.matchesOriginal == 1 && resolved.matchesPatched == 0) {

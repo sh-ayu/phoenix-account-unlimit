@@ -1,9 +1,17 @@
 // phxal - standalone launcher, verifier, and injector for phoenix-account-unlimit.
 //
-//   phxal.exe --launch [Discord.exe] [-- args...]   verify signatures, launch & inject (recommended)
-//   phxal.exe --verify [Discord.exe]                verify signatures on disk without modifying anything
-//   phxal.exe [--attach] [--wait SEC] [--pid N]     inject into an already-running Discord Phoenix
+//   phxal.exe --launch [Discord.exe] [--restart] [-- args...]
+//   phxal.exe --verify [Discord.exe]
+//   phxal.exe --list
+//   phxal.exe [--attach] [--wait SEC] [--pid N]
 //   phxal.exe --dll "C:\...\phoenix-account-unlimit.dll"
+//
+// Exit codes:
+//   0 = success
+//   1 = signature mismatch, verification failure, or injection error
+//   2 = invalid arguments or missing files
+//   3 = target Discord Phoenix is already running without phoenix-account-unlimit
+//       (pass --restart or quit Discord from the system tray first)
 
 #include "patch_config.h"
 #include "signatures.h"
@@ -11,7 +19,9 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <cwchar>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -20,13 +30,39 @@ namespace {
 
 constexpr const wchar_t* kDefaultDll = L"phoenix-account-unlimit.dll";
 constexpr const wchar_t* kConfigName = L"phoenix_account_unlimit.ini";
+constexpr const wchar_t* kExeOverrideEnv = L"PHXAL_DISCORD_EXE";
+constexpr int kExitAlreadyRunningUnpatched = 3;
+
+constexpr const wchar_t* kTargetNames[] = {
+   L"Discord.exe",
+   L"DiscordDevelopment.exe",
+   L"DiscordPTB.exe",
+   L"DiscordCanary.exe",
+};
 
 void say(const wchar_t* format, ...) {
+   wchar_t wideBuf[4096];
    va_list args;
    va_start(args, format);
-   vwprintf(format, args);
+   _vsnwprintf_s(wideBuf, _countof(wideBuf), _TRUNCATE, format, args);
    va_end(args);
-   wprintf(L"\n");
+
+   std::wstring line(wideBuf);
+   line += L"\n";
+   const std::string utf8 = phxal::narrow(line);
+   HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+   if (out != nullptr && out != INVALID_HANDLE_VALUE) {
+      DWORD mode = 0;
+      if (GetConsoleMode(out, &mode)) {
+         DWORD written = 0;
+         WriteConsoleW(out, line.c_str(), static_cast<DWORD>(line.size()), &written, nullptr);
+         return;
+      }
+      DWORD written = 0;
+      WriteFile(out, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+      return;
+   }
+   fwrite(utf8.data(), 1, utf8.size(), stdout);
 }
 
 std::wstring selfDirectory() {
@@ -43,20 +79,297 @@ std::wstring selfDirectory() {
    return path;
 }
 
-std::wstring defaultDiscordPath() {
+std::wstring parentDirectory(const std::wstring& path) {
+   const size_t slash = path.find_last_of(L"\\/");
+   if (slash == std::wstring::npos) {
+      return {};
+   }
+   return path.substr(0, slash);
+}
+
+std::wstring baseNameOf(const std::wstring& path) {
+   const size_t slash = path.find_last_of(L"\\/");
+   return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+bool fileExists(const std::wstring& path) {
+   const DWORD attr = GetFileAttributesW(path.c_str());
+   return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+bool containsCaseInsensitive(const std::wstring& haystack, const wchar_t* needle) {
+   std::wstring lowerH = haystack;
+   std::wstring lowerN = needle;
+   for (wchar_t& c : lowerH) {
+      c = static_cast<wchar_t>(towlower(c));
+   }
+   for (wchar_t& c : lowerN) {
+      c = static_cast<wchar_t>(towlower(c));
+   }
+   return lowerH.find(lowerN) != std::wstring::npos;
+}
+
+bool isPhoenixImagePath(const std::wstring& path) {
+   return containsCaseInsensitive(path, L"\\DiscordPhoenix\\") ||
+          containsCaseInsensitive(path, L"\\phoenix-");
+}
+
+std::vector<unsigned long> parseVersionNumbers(const std::wstring& text) {
+   std::vector<unsigned long> parts;
+   const wchar_t* p = text.c_str();
+   while (*p != L'\0') {
+      if (*p >= L'0' && *p <= L'9') {
+         wchar_t* end = nullptr;
+         parts.push_back(wcstoul(p, &end, 10));
+         p = end;
+      } else {
+         ++p;
+      }
+   }
+   return parts;
+}
+
+bool versionGreater(const std::wstring& a, const std::wstring& b) {
+   const auto va = parseVersionNumbers(a);
+   const auto vb = parseVersionNumbers(b);
+   const size_t n = va.size() > vb.size() ? va.size() : vb.size();
+   for (size_t i = 0; i < n; ++i) {
+      const unsigned long pa = i < va.size() ? va[i] : 0;
+      const unsigned long pb = i < vb.size() ? vb[i] : 0;
+      if (pa != pb) {
+         return pa > pb;
+      }
+   }
+   return a > b;
+}
+
+std::wstring processImagePath(DWORD pid) {
+   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+   if (process == nullptr) {
+      return {};
+   }
+   wchar_t path[1024] = {};
+   DWORD size = _countof(path);
+   std::wstring result;
+   if (QueryFullProcessImageNameW(process, 0, path, &size)) {
+      result.assign(path, size);
+   }
+   CloseHandle(process);
+   return result;
+}
+
+std::vector<DWORD> findRunningByPath(const std::wstring& exePath) {
+   std::vector<DWORD> pids;
+   const std::wstring wantName = baseNameOf(exePath);
+   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+   if (snapshot == INVALID_HANDLE_VALUE) {
+      return pids;
+   }
+   PROCESSENTRY32W entry{};
+   entry.dwSize = sizeof(entry);
+   if (Process32FirstW(snapshot, &entry)) {
+      do {
+         if (_wcsicmp(entry.szExeFile, wantName.c_str()) != 0) {
+            continue;
+         }
+         const std::wstring full = processImagePath(entry.th32ProcessID);
+         if (!full.empty() && _wcsicmp(full.c_str(), exePath.c_str()) == 0) {
+            pids.push_back(entry.th32ProcessID);
+         }
+      } while (Process32NextW(snapshot, &entry));
+   }
+   CloseHandle(snapshot);
+   return pids;
+}
+
+bool hasLoadedModule(DWORD pid, const std::wstring& moduleBaseName) {
+   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+   if (snapshot == INVALID_HANDLE_VALUE) {
+      return false;
+   }
+   MODULEENTRY32W entry{};
+   entry.dwSize = sizeof(entry);
+   bool found = false;
+   if (Module32FirstW(snapshot, &entry)) {
+      do {
+         if (_wcsicmp(entry.szModule, moduleBaseName.c_str()) == 0) {
+            found = true;
+            break;
+         }
+      } while (Module32NextW(snapshot, &entry));
+   }
+   CloseHandle(snapshot);
+   return found;
+}
+
+void focusProcessWindow(DWORD pid) {
+   struct FindCtx {
+      DWORD pid;
+      HWND found;
+   } ctx{pid, nullptr};
+   EnumWindows(
+      [](HWND hwnd, LPARAM lp) -> BOOL {
+         auto* c = reinterpret_cast<FindCtx*>(lp);
+         DWORD wpid = 0;
+         GetWindowThreadProcessId(hwnd, &wpid);
+         if (wpid != c->pid) {
+            return TRUE;
+         }
+         if (GetWindow(hwnd, GW_OWNER) != nullptr) {
+            return TRUE;
+         }
+         if (GetWindowTextLengthW(hwnd) == 0) {
+            return TRUE;
+         }
+         c->found = hwnd;
+         return FALSE;
+      },
+      reinterpret_cast<LPARAM>(&ctx));
+   if (ctx.found != nullptr) {
+      ShowWindow(ctx.found, IsIconic(ctx.found) ? SW_RESTORE : SW_SHOW);
+      SetForegroundWindow(ctx.found);
+   }
+}
+
+struct PhoenixInstall {
+   std::wstring channel;
+   std::wstring exePath;
+   bool hasAccountsJson = false;
+   bool running = false;
+   int priority = 0;
+};
+
+std::wstring newestPhoenixInChannel(const std::wstring& channelDir, const wchar_t* exeName) {
+   const std::wstring pattern = channelDir + L"\\phoenix-*";
+   WIN32_FIND_DATAW fd{};
+   HANDLE find = FindFirstFileW(pattern.c_str(), &fd);
+   if (find == INVALID_HANDLE_VALUE) {
+      return {};
+   }
+   std::wstring bestDir;
+   std::wstring bestExe;
+   do {
+      if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+         continue;
+      }
+      const std::wstring dirName = fd.cFileName;
+      const std::wstring candidate = channelDir + L"\\" + dirName + L"\\" + exeName;
+      if (!fileExists(candidate)) {
+         continue;
+      }
+      if (bestDir.empty() || versionGreater(dirName, bestDir)) {
+         bestDir = dirName;
+         bestExe = candidate;
+      }
+   } while (FindNextFileW(find, &fd));
+   FindClose(find);
+   return bestExe;
+}
+
+std::vector<PhoenixInstall> discoverPhoenixInstalls() {
+   std::vector<PhoenixInstall> out;
    wchar_t local[MAX_PATH] = {};
    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
    if (length == 0 || length >= MAX_PATH) {
-      return {};
+      return out;
    }
-   const std::wstring base = std::wstring(local) + L"\\DiscordPhoenix\\app\\";
-   for (const wchar_t* name : {L"DiscordDevelopment.exe", L"Discord.exe"}) {
-      const std::wstring candidate = base + name;
-      if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
-         return candidate;
+   const std::wstring root(local);
+
+   struct ChannelSpec {
+      const wchar_t* folder;
+      const wchar_t* exe;
+      const wchar_t* label;
+      int priority;
+   };
+   const ChannelSpec channels[] = {
+      {L"Discord", L"Discord.exe", L"Discord (Stable Phoenix)", 0},
+      {L"DiscordPTB", L"DiscordPTB.exe", L"Discord PTB (Phoenix)", 2},
+      {L"DiscordCanary", L"DiscordCanary.exe", L"Discord Canary (Phoenix)", 3},
+      {L"DiscordDevelopment", L"DiscordDevelopment.exe", L"Discord Development (Phoenix)", 4},
+   };
+
+   for (const ChannelSpec& ch : channels) {
+      const std::wstring dir = root + L"\\" + ch.folder;
+      const std::wstring exe = newestPhoenixInChannel(dir, ch.exe);
+      if (!exe.empty()) {
+         PhoenixInstall item;
+         item.channel = ch.label;
+         item.exePath = exe;
+         item.hasAccountsJson = fileExists(dir + L"\\accounts.json");
+         item.running = !findRunningByPath(exe).empty();
+         item.priority = ch.priority;
+         out.push_back(std::move(item));
       }
    }
-   return base + L"DiscordDevelopment.exe";
+
+   // Standalone DiscordPhoenix channel (%LOCALAPPDATA%\DiscordPhoenix\app\)
+   const std::wstring standaloneDir = root + L"\\DiscordPhoenix";
+   const std::wstring appDir = standaloneDir + L"\\app";
+   std::wstring standaloneExe;
+   FILETIME bestTime{};
+   for (const wchar_t* name : {L"Discord.exe", L"DiscordDevelopment.exe"}) {
+      const std::wstring candidate = appDir + L"\\" + name;
+      WIN32_FILE_ATTRIBUTE_DATA data{};
+      if (GetFileAttributesExW(candidate.c_str(), GetFileExInfoStandard, &data) &&
+          (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+         if (standaloneExe.empty() ||
+             CompareFileTime(&data.ftLastWriteTime, &bestTime) > 0) {
+            standaloneExe = candidate;
+            bestTime = data.ftLastWriteTime;
+         }
+      }
+   }
+   if (!standaloneExe.empty()) {
+      PhoenixInstall item;
+      item.channel = L"DiscordPhoenix (Standalone)";
+      item.exePath = standaloneExe;
+      item.hasAccountsJson = fileExists(standaloneDir + L"\\accounts.json");
+      item.running = !findRunningByPath(standaloneExe).empty();
+      item.priority = 1;
+      out.push_back(std::move(item));
+   }
+
+   std::sort(out.begin(), out.end(), [](const PhoenixInstall& a, const PhoenixInstall& b) {
+      if (a.running != b.running) {
+         return a.running > b.running;
+      }
+      if (a.hasAccountsJson != b.hasAccountsJson) {
+         return a.hasAccountsJson > b.hasAccountsJson;
+      }
+      return a.priority < b.priority;
+   });
+   return out;
+}
+
+bool hasElectronOnlyDiscord() {
+   wchar_t local[MAX_PATH] = {};
+   const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+   if (length == 0 || length >= MAX_PATH) {
+      return false;
+   }
+   for (const wchar_t* folder : {L"Discord", L"DiscordPTB", L"DiscordCanary"}) {
+      const std::wstring pattern = std::wstring(local) + L"\\" + folder + L"\\app-*";
+      WIN32_FIND_DATAW fd{};
+      HANDLE find = FindFirstFileW(pattern.c_str(), &fd);
+      if (find != INVALID_HANDLE_VALUE) {
+         FindClose(find);
+         return true;
+      }
+   }
+   return false;
+}
+
+std::wstring defaultDiscordPath() {
+   wchar_t envBuf[1024] = {};
+   const DWORD envLen = GetEnvironmentVariableW(kExeOverrideEnv, envBuf, _countof(envBuf));
+   if (envLen > 0 && envLen < _countof(envBuf)) {
+      return std::wstring(envBuf, envLen);
+   }
+   const auto installs = discoverPhoenixInstalls();
+   if (!installs.empty()) {
+      return installs.front().exePath;
+   }
+   return {};
 }
 
 bool enableDebugPrivilege() {
@@ -78,52 +391,39 @@ bool enableDebugPrivilege() {
    return ok;
 }
 
-std::wstring processImagePath(DWORD pid) {
-   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-   if (process == nullptr) {
-      return {};
-   }
-   wchar_t path[MAX_PATH] = {};
-   DWORD size = MAX_PATH;
-   std::wstring result;
-   if (QueryFullProcessImageNameW(process, 0, path, &size)) {
-      result.assign(path, size);
-   }
-   CloseHandle(process);
-   return result;
-}
-
 DWORD findPhoenixClient(const std::wstring& explicitName) {
-   const wchar_t* candidates[] = {L"DiscordDevelopment.exe", L"Discord.exe"};
-   DWORD fallback = 0;
-   for (const wchar_t* name : candidates) {
-      if (!explicitName.empty() && _wcsicmp(explicitName.c_str(), name) != 0) {
-         continue;
-      }
-      HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-      if (snapshot == INVALID_HANDLE_VALUE) {
-         continue;
-      }
-      PROCESSENTRY32W entry{};
-      entry.dwSize = sizeof(entry);
-      if (Process32FirstW(snapshot, &entry)) {
-         do {
-            if (_wcsicmp(entry.szExeFile, name) != 0) {
-               continue;
-            }
-            const std::wstring path = processImagePath(entry.th32ProcessID);
-            if (path.find(L"\\DiscordPhoenix\\") != std::wstring::npos) {
-               CloseHandle(snapshot);
-               return entry.th32ProcessID;
-            }
-            if (fallback == 0) {
-               fallback = entry.th32ProcessID;
-            }
-         } while (Process32NextW(snapshot, &entry));
-      }
-      CloseHandle(snapshot);
+   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+   if (snapshot == INVALID_HANDLE_VALUE) {
+      return 0;
    }
-   return fallback;
+   DWORD found = 0;
+   PROCESSENTRY32W entry{};
+   entry.dwSize = sizeof(entry);
+   if (Process32FirstW(snapshot, &entry)) {
+      do {
+         bool nameMatch = false;
+         if (!explicitName.empty()) {
+            nameMatch = (_wcsicmp(entry.szExeFile, explicitName.c_str()) == 0);
+         } else {
+            for (const wchar_t* candidate : kTargetNames) {
+               if (_wcsicmp(entry.szExeFile, candidate) == 0) {
+                  nameMatch = true;
+                  break;
+               }
+            }
+         }
+         if (!nameMatch) {
+            continue;
+         }
+         const std::wstring path = processImagePath(entry.th32ProcessID);
+         if (isPhoenixImagePath(path)) {
+            found = entry.th32ProcessID;
+            break;
+         }
+      } while (Process32NextW(snapshot, &entry));
+   }
+   CloseHandle(snapshot);
+   return found;
 }
 
 void* writeRemoteString(HANDLE process, const std::wstring& text) {
@@ -176,6 +476,26 @@ bool inject(DWORD pid, const std::wstring& dllPath) {
    }
    CloseHandle(process);
    return ok;
+}
+
+bool terminatePids(const std::vector<DWORD>& pids) {
+   std::vector<HANDLE> handles;
+   for (DWORD pid : pids) {
+      HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+      if (h != nullptr) {
+         TerminateProcess(h, 0);
+         handles.push_back(h);
+      }
+   }
+   bool allExited = true;
+   for (HANDLE h : handles) {
+      if (WaitForSingleObject(h, 5000) != WAIT_OBJECT_0) {
+         allExited = false;
+      }
+      CloseHandle(h);
+   }
+   Sleep(300);
+   return allExited;
 }
 
 bool rvaToOffset(
@@ -236,8 +556,8 @@ int verifyImage(const std::wstring& exePath, const std::wstring& configPath, boo
 
    std::vector<phxal::PatchDef> patches;
    bool fromIni = false;
-   if (GetFileAttributesW(configPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-      patches = phxal::loadConfig(phxal::narrow(configPath));
+   if (fileExists(configPath)) {
+      patches = phxal::loadConfig(configPath);
       fromIni = !patches.empty();
    }
 
@@ -313,12 +633,18 @@ int verifyImage(const std::wstring& exePath, const std::wstring& configPath, boo
 std::wstring configPathBesideDll(const std::wstring& dllPath) {
    wchar_t dllFull[MAX_PATH] = {};
    GetFullPathNameW(dllPath.c_str(), MAX_PATH, dllFull, nullptr);
-   std::wstring dir = dllFull;
-   const size_t slash = dir.find_last_of(L'\\');
-   if (slash != std::wstring::npos) {
-      dir.resize(slash);
+   return parentDirectory(dllFull) + L"\\" + kConfigName;
+}
+
+void explainMissingPhoenix() {
+   say(L"Discord Phoenix executable was not found.");
+   if (hasElectronOnlyDiscord()) {
+      say(L"Only the classic Electron Discord (app-1.0.*) was detected.");
+      say(L"This tool only supports Discord Phoenix (phoenix-2.0.* / DiscordPhoenix).");
+   } else {
+      say(L"Install Discord Phoenix first, or pass the path explicitly:");
+      say(L"  phxal.exe --launch \"C:\\path\\to\\Discord.exe\"");
    }
-   return dir + L"\\" + kConfigName;
 }
 
 }  // namespace
@@ -330,6 +656,8 @@ int wmain(int argc, wchar_t** argv) {
    DWORD waitSeconds = 0;
    bool launchMode = false;
    bool verifyMode = false;
+   bool listMode = false;
+   bool restartIfRunning = false;
    std::wstring launchPath;
    std::wstring launchArgs;
    std::wstring verifyPath;
@@ -362,6 +690,10 @@ int wmain(int argc, wchar_t** argv) {
          dllPath = argv[++i];
       } else if (arg == L"--name" && hasNext) {
          targetName = argv[++i];
+      } else if (arg == L"--restart") {
+         restartIfRunning = true;
+      } else if (arg == L"--list") {
+         listMode = true;
       } else if (arg == L"--attach") {
          // Explicit attach mode (default when neither --launch nor --verify is set).
       } else if (arg == L"--launch") {
@@ -375,8 +707,8 @@ int wmain(int argc, wchar_t** argv) {
             verifyPath = argv[++i];
          }
       } else if (arg == L"--help" || arg == L"-h") {
-         say(L"usage: phxal [--launch [Discord.exe] [-- args...] | --verify [Discord.exe] | "
-             L"--attach | --pid N] [--wait SEC] [--dll path]");
+         say(L"usage: phxal [--launch [Discord.exe] [--restart] [-- args...] | "
+             L"--verify [Discord.exe] | --list | --attach | --pid N] [--wait SEC] [--dll path]");
          return 0;
       } else {
          say(L"unknown argument: %ls", arg.c_str());
@@ -384,18 +716,37 @@ int wmain(int argc, wchar_t** argv) {
       }
    }
 
+   if (listMode) {
+      const auto installs = discoverPhoenixInstalls();
+      if (installs.empty()) {
+         explainMissingPhoenix();
+         return 2;
+      }
+      for (size_t i = 0; i < installs.size(); ++i) {
+         const auto& it = installs[i];
+         say(L"[%zu]%ls %ls -> %ls%ls%ls",
+             i,
+             i == 0 ? L" (default)" : L"",
+             it.channel.c_str(),
+             it.exePath.c_str(),
+             it.running ? L" [running]" : L"",
+             it.hasAccountsJson ? L" [profile]" : L"");
+      }
+      return 0;
+   }
+
    const std::wstring configPath = configPathBesideDll(dllPath);
 
    if (verifyMode) {
       const std::wstring image = verifyPath.empty() ? defaultDiscordPath() : verifyPath;
       if (image.empty()) {
-         say(L"cannot resolve Discord Phoenix path; pass it explicitly");
+         explainMissingPhoenix();
          return 2;
       }
       return verifyImage(image, configPath, false);
    }
 
-   if (GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+   if (!fileExists(dllPath)) {
       say(L"dll not found: %ls", dllPath.c_str());
       return 2;
    }
@@ -409,9 +760,45 @@ int wmain(int argc, wchar_t** argv) {
       if (launchPath.empty()) {
          launchPath = defaultDiscordPath();
       }
-      if (launchPath.empty() || GetFileAttributesW(launchPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+      if (launchPath.empty()) {
+         explainMissingPhoenix();
+         return 2;
+      }
+      if (!fileExists(launchPath)) {
          say(L"Discord Phoenix executable not found: %ls", launchPath.c_str());
          return 2;
+      }
+
+      // Check whether this Discord Phoenix executable is already running.
+      // A second Discord instance hands off to the running one and exits, so
+      // launching while an unpatched instance is open (including in the system
+      // tray) would leave the user on the unpatched instance.
+      const std::vector<DWORD> running = findRunningByPath(launchPath);
+      if (!running.empty()) {
+         const std::wstring dllBase = baseNameOf(dllPath);
+         DWORD patchedPid = 0;
+         for (DWORD pid : running) {
+            if (hasLoadedModule(pid, dllBase)) {
+               patchedPid = pid;
+               break;
+            }
+         }
+         if (patchedPid != 0 && !restartIfRunning) {
+            say(L"Discord Phoenix is already running with phoenix-account-unlimit active (pid %lu).",
+                patchedPid);
+            focusProcessWindow(patchedPid);
+            return 0;
+         }
+         if (!restartIfRunning) {
+            say(L"Discord Phoenix is already running without phoenix-account-unlimit (pid %lu).",
+                running.front());
+            say(L"Quit Discord completely (including the system tray) and launch again, or pass --restart.");
+            return kExitAlreadyRunningUnpatched;
+         }
+         say(L"stopping %zu running Discord Phoenix process(es) before relaunch...", running.size());
+         if (!terminatePids(running)) {
+            say(L"warning: one or more running Discord processes did not exit in time");
+         }
       }
 
       // Fail-safe preflight check: refuse to launch an unpatched client if a
@@ -419,7 +806,7 @@ int wmain(int argc, wchar_t** argv) {
       const int vrc = verifyImage(launchPath, configPath, true);
       if (vrc != 0) {
          say(L"aborting launch to protect extra accounts (Discord Phoenix may have updated).");
-         say(L"run `phxal.exe --verify` for details.");
+         say(L"run `phxal.exe --verify \"%ls\"` for details.", launchPath.c_str());
          return vrc;
       }
 
@@ -429,6 +816,7 @@ int wmain(int argc, wchar_t** argv) {
       if (!launchArgs.empty()) {
          command += L" " + launchArgs;
       }
+      const std::wstring workDir = parentDirectory(launchPath);
       if (!CreateProcessW(
              launchPath.c_str(),
              command.data(),
@@ -437,14 +825,14 @@ int wmain(int argc, wchar_t** argv) {
              FALSE,
              CREATE_SUSPENDED,
              nullptr,
-             nullptr,
+             workDir.empty() ? nullptr : workDir.c_str(),
              &startup,
              &launched)) {
          say(L"CreateProcessW failed: %lu", GetLastError());
          return 1;
       }
       explicitPid = launched.dwProcessId;
-      say(L"launched pid %lu, injecting", explicitPid);
+      say(L"launched %ls (pid %lu), injecting", launchPath.c_str(), explicitPid);
    }
 
    if (explicitPid == 0) {
@@ -455,7 +843,7 @@ int wmain(int argc, wchar_t** argv) {
             break;
          }
          if (GetTickCount64() >= deadline) {
-            say(L"no Phoenix client process found (looked for DiscordDevelopment.exe / Discord.exe)");
+            say(L"no running Discord Phoenix process found");
             return 1;
          }
          Sleep(500);
@@ -478,7 +866,7 @@ int wmain(int argc, wchar_t** argv) {
 
    if (launched.hProcess != nullptr) {
       if (ok && readyEvent != nullptr) {
-         const DWORD waited = WaitForSingleObject(readyEvent, 10000);
+         const DWORD waited = WaitForSingleObject(readyEvent, 15000);
          if (waited != WAIT_OBJECT_0) {
             say(L"error: timed out waiting for patch worker (code %lu); terminating child", waited);
             ok = false;

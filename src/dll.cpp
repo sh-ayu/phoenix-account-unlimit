@@ -30,7 +30,12 @@ using phxal::PatchDef;
 
 namespace {
 
-constexpr const wchar_t* kTargetModules[] = {L"Discord.exe", L"DiscordDevelopment.exe"};
+constexpr const wchar_t* kTargetModules[] = {
+   L"Discord.exe",
+   L"DiscordDevelopment.exe",
+   L"DiscordPTB.exe",
+   L"DiscordCanary.exe",
+};
 constexpr const wchar_t* kLogName = L"phoenix-account-unlimit.log";
 constexpr const wchar_t* kConfigName = L"phoenix_account_unlimit.ini";
 constexpr const wchar_t* kDryRunEnv = L"PHXAL_DRY_RUN";
@@ -63,7 +68,7 @@ constexpr char kOriginalRestartScript[] =
    "            }\n"
    "            ";
 
-constexpr char kPatchedRestartScriptPrefix[] =
+constexpr char kPatchedRestartScript[] =
    "$p = $env:ZED_RESTART_PID\n"
    "$e = $env:ZED_RESTART_EXECUTABLE\n"
    "$a = $env:ZED_RESTART_ARGUMENTS\n"
@@ -73,11 +78,8 @@ constexpr char kPatchedRestartScriptPrefix[] =
    "while (Get-Process -Id $p -ErrorAction SilentlyContinue) {\n"
    "    Start-Sleep -Seconds 0.1\n"
    "}\n"
-   "$l = '";
-
-constexpr char kPatchedRestartScriptSuffix[] =
-   "'\n"
-   "if (Test-Path -LiteralPath $l -PathType Leaf) {\n"
+   "$l = $env:PHXAL_RESTART_EXE\n"
+   "if ($l -and (Test-Path -LiteralPath $l -PathType Leaf)) {\n"
    "    $q = [char]34\n"
    "    $cmd = \"--launch $q$e$q\"\n"
    "    if ($a) { $cmd = \"$cmd -- $a\" }\n"
@@ -100,7 +102,7 @@ using CreateProcessWFn = BOOL(WINAPI*)(
    LPSTARTUPINFOW,
    LPPROCESS_INFORMATION);
 
-std::string gLogPath;
+std::wstring gLogPathW;
 std::wstring gModuleDir;
 std::vector<PatchDef> gApplied;
 CRITICAL_SECTION gLock;
@@ -128,11 +130,11 @@ void logV(const char* format, va_list args) {
       body);
 
    OutputDebugStringA(line);
-   if (gLogPath.empty()) {
+   if (gLogPathW.empty()) {
       return;
    }
-   HANDLE file = CreateFileA(
-      gLogPath.c_str(),
+   HANDLE file = CreateFileW(
+      gLogPathW.c_str(),
       FILE_APPEND_DATA,
       FILE_SHARE_READ | FILE_SHARE_WRITE,
       nullptr,
@@ -169,7 +171,7 @@ bool resolvePatches(std::uint8_t* base, std::vector<PatchDef>& out) {
    out.clear();
    const std::wstring iniWide = gModuleDir + L"\\" + kConfigName;
    if (GetFileAttributesW(iniWide.c_str()) != INVALID_FILE_ATTRIBUTES) {
-      out = phxal::loadConfig(phxal::narrow(iniWide));
+      out = phxal::loadConfig(iniWide);
       if (!out.empty()) {
          logLine("config: using %zu override patch(es) from phoenix_account_unlimit.ini", out.size());
          return true;
@@ -460,27 +462,11 @@ void patchRestartScript() {
    const std::wstring launcherPathW = gModuleDir + L"\\phxal.exe";
    SetEnvironmentVariableW(kRestartExeEnv, launcherPathW.c_str());
 
-   std::string escapedLauncher;
-   for (char c : phxal::narrow(launcherPathW)) {
-      if (c == '\'') {
-         escapedLauncher += "''";
-      } else {
-         escapedLauncher.push_back(c);
-      }
-   }
-   const std::string scriptText =
-      std::string(kPatchedRestartScriptPrefix) + escapedLauncher + kPatchedRestartScriptSuffix;
-
    constexpr size_t kOrigLen = sizeof(kOriginalRestartScript) - 1;
-   if (scriptText.size() > kOrigLen) {
-      logLine(
-         "restart_script: skipped (launcher path too long: %zu > %zu)",
-         scriptText.size(),
-         kOrigLen);
-      return;
-   }
+   constexpr size_t kPatchedLen = sizeof(kPatchedRestartScript) - 1;
+   static_assert(kPatchedLen <= kOrigLen, "patched restart script exceeds original length");
    std::vector<std::uint8_t> replacement(kOrigLen, static_cast<std::uint8_t>(' '));
-   memcpy(replacement.data(), scriptText.data(), scriptText.size());
+   memcpy(replacement.data(), kPatchedRestartScript, kPatchedLen);
 
    const std::string_view needle(kOriginalRestartScript, kOrigLen);
    const std::string_view patchedNeedle(
@@ -561,7 +547,7 @@ void worker() {
       signalEvent(L"Local\\phxal_ready_");
       return;
    }
-   gLogPath = phxal::narrow(gModuleDir) + "\\" + phxal::narrow(kLogName);
+   gLogPathW = gModuleDir + L"\\" + kLogName;
    logLine("phoenix-account-unlimit loaded (pid %lu)", GetCurrentProcessId());
 
    wchar_t mainPath[MAX_PATH] = {};
