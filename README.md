@@ -43,7 +43,7 @@ Discord Phoenix を完全終了した状態で、以下のいずれかで起動�
 - **未パッチ起動に注意**: メモリパッチのみのため、Discord を完全終了したあとに **通常のショートカットやスタートアップから起動すると、Discord 自身の起動時同期処理で 6 件目以降が自動ログアウトされます**。6 垢以上を維持する間は毎回 `phxal-launch.exe`（または `phxal.exe --launch`）から起動してください。
 - **Discord 更新時**: Phoenix のアップデートでシグネチャが合わなくなった場合、`phxal-launch.exe` は 6 垢目保護のため起動を停止します。アップデート対応版が出るまで待つか、上級者向けに同フォルダへ `phoenix_account_unlimit.ini` を置くと RVA を手動オーバーライドできます。
 - **利用規約・免責**: Discord クライアントのメモリ改変にあたるため、利用は自己責任でお願いします。サーバー側の仕様や制限は変更できません。
-- **セキュリティソフトの誤検知**: DLL インジェクション（`CreateRemoteThread` + `LoadLibraryW`）および `CreateProcessW` フックを使用するため、Windows Defender 等に誤検知される場合があります。すべてのソースコードを公開しており、GitHub Actions 上でソースから直接ビルドしています。
+- **セキュリティソフトの誤検知**: DLL インジェクション（`CreateRemoteThread` + `LoadLibraryW`）および `CreateProcessW` フックを使用するため、Windows Defender 等に誤検知される場合があります。すべてのソースコードを公開しており、ローカルの `build.ps1` または GitHub Actions から直接ビルドできます。
 
 ## パッチ内容（技術概要）
 
