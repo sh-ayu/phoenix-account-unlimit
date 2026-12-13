@@ -1,0 +1,8 @@
+build/
+dist/
+*.log
+*.obj
+*.exp
+*.lib
+*.pdb
+phoenix_account_unlimit.ini
